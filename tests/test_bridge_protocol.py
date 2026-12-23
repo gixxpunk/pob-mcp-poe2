@@ -8,6 +8,9 @@ this for real; see the README's "Verification" section.
 
 from __future__ import annotations
 
+import base64
+import zlib
+
 import pytest
 
 from pob_mcp.bridge import BridgeError, BridgeProcess
@@ -97,6 +100,28 @@ async def test_save_and_reload_round_trip(bridge: BridgeProcess) -> None:
     await bridge.call("load_build_xml", {"xml": xml, "name": "reloaded"})
     stats = (await bridge.call("get_stats"))["stats"]
     assert "Life" in stats
+
+
+@pytest.mark.asyncio
+async def test_build_code_uses_pob_zlib_format(bridge: BridgeProcess) -> None:
+    await bridge.call("new_build", {"name": "pob-mcp test"})
+    code = (await bridge.call("save_build_code"))["code"]
+    xml = zlib.decompress(base64.urlsafe_b64decode(code))  # raises unless zlib-framed, like PoB's own codes
+    assert b"<PathOfBuilding" in xml
+    assert (await bridge.call("load_build_code", {"code": code}))["ok"] is True
+
+    # headerless deflate, as exported by older pob-mcp versions, must still load
+    raw = zlib.compressobj(9, zlib.DEFLATED, -15)
+    raw_code = base64.urlsafe_b64encode(raw.compress(xml) + raw.flush()).decode()
+    assert (await bridge.call("load_build_code", {"code": raw_code}))["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_list_uniques_for_slot_is_nonempty(bridge: BridgeProcess) -> None:
+    """Item parse errors are swallowed per unique, so a broken Item constructor
+    call would otherwise only show up as an empty candidate list."""
+    await bridge.call("new_build", {"name": "pob-mcp test"})
+    assert (await bridge.call("list_uniques_for_slot", {"slot": "Amulet"}))["total"] > 0
 
 
 @pytest.mark.asyncio

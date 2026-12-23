@@ -11,7 +11,7 @@
 -- installs exclude that file (manifest.cfg's [program] exclude-files).
 -- Differences from the original:
 --   * stdout is reserved for JSON-RPC frames; ConPrintf/print go to stderr.
---   * Deflate/Inflate are real (LuaJIT FFI + zlib, raw deflate/wbits=-15)
+--   * Deflate/Inflate are real (LuaJIT FFI + zlib, zlib/gzip framing)
 --     instead of no-op stubs -- Timeless Jewel data and build import/export
 --     codes both depend on them.
 --   * continuousIntegrationMode is left off, so ModCache.lua loads normally
@@ -220,7 +220,11 @@ function require(name)
 end
 
 -- ===========================================================================
--- Real Deflate/Inflate via LuaJIT FFI + zlib (raw deflate, wbits=-15).
+-- Real Deflate/Inflate via LuaJIT FFI + zlib.
+--
+-- PoB's own share codes are zlib-framed (base64 "eN..."), so Deflate writes
+-- that (or gzip, when PoB passes isGzip). Inflate auto-detects zlib/gzip and
+-- falls back to headerless deflate, which older pob-mcp versions exported.
 --
 -- Needed for: build import/export codes (paste-code and share-code flows)
 -- and Timeless Jewel lookup tables (src/Modules/DataLegionLookUpTableHelper.lua),
@@ -287,10 +291,12 @@ end
 local Z_OK, Z_STREAM_END, Z_NO_FLUSH, Z_FINISH, Z_DEFLATED = 0, 1, 0, 4, 8
 local ZLIB_VERSION = "1.2.11" -- only the major digit is actually checked by zlib
 
-local function ffiDeflate(data)
+local WBITS_ZLIB, WBITS_GZIP, WBITS_AUTO, WBITS_RAW = 15, 31, 47, -15
+
+local function ffiDeflate(data, wbits)
 	if not zlib then error("zlib is not available on this system", 0) end
 	local strm = ffi.new("pob_mcp_z_stream")
-	local ret = zlib.deflateInit2_(strm, 9, Z_DEFLATED, -15, 8, 0, ZLIB_VERSION, ffi.sizeof(strm))
+	local ret = zlib.deflateInit2_(strm, 9, Z_DEFLATED, wbits, 8, 0, ZLIB_VERSION, ffi.sizeof(strm))
 	if ret ~= Z_OK then error("deflateInit2_ failed: code " .. ret, 0) end
 	local inBuf = ffi.new("uint8_t[?]", #data, data)
 	strm.next_in = inBuf
@@ -315,10 +321,10 @@ local function ffiDeflate(data)
 	return table.concat(chunks)
 end
 
-local function ffiInflate(data)
+local function ffiInflate(data, wbits)
 	if not zlib then error("zlib is not available on this system", 0) end
 	local strm = ffi.new("pob_mcp_z_stream")
-	local ret = zlib.inflateInit2_(strm, -15, ZLIB_VERSION, ffi.sizeof(strm))
+	local ret = zlib.inflateInit2_(strm, wbits, ZLIB_VERSION, ffi.sizeof(strm))
 	if ret ~= Z_OK then error("inflateInit2_ failed: code " .. ret, 0) end
 	local inBuf = ffi.new("uint8_t[?]", #data, data)
 	strm.next_in = inBuf
@@ -350,8 +356,8 @@ local function ffiInflate(data)
 	return table.concat(chunks)
 end
 
-function Deflate(data)
-	local ok, result = pcall(ffiDeflate, data)
+function Deflate(data, isGzip)
+	local ok, result = pcall(ffiDeflate, data, isGzip and WBITS_GZIP or WBITS_ZLIB)
 	if ok then
 		return result
 	end
@@ -359,9 +365,13 @@ function Deflate(data)
 	return ""
 end
 function Inflate(data)
-	local ok, result = pcall(ffiInflate, data)
+	local ok, result = pcall(ffiInflate, data, WBITS_AUTO)
 	if ok then
 		return result
+	end
+	local rawOk, rawResult = pcall(ffiInflate, data, WBITS_RAW)
+	if rawOk then
+		return rawResult
 	end
 	stderrPrint("[pob-mcp] Inflate unavailable: " .. tostring(result))
 	return ""
@@ -775,7 +785,7 @@ end
 
 methods.create_spec = function(params)
 	ensureBuildLoaded()
-	local newSpec = new("PassiveSpec", build, build.spec.treeVersion)
+	local newSpec = new("PassiveSpec"):PassiveSpec(build, build.spec.treeVersion)
 	newSpec.title = (params and params.title) or "New Tree"
 	newSpec:SelectClass(build.spec.curClassId)
 	newSpec:SelectAscendClass(build.spec.curAscendClassId)
@@ -929,7 +939,7 @@ end
 methods.equip_item_raw = function(params)
 	ensureBuildLoaded()
 	if not params or not params.text then error("params.text (raw item text) is required", 0) end
-	local item = new("Item", params.text)
+	local item = new("Item"):Item(params.text)
 	item:BuildAndParseRaw()
 	if not item.base then
 		error("could not parse item text (unrecognised base type or format)", 0)
@@ -1108,7 +1118,7 @@ local function getUniquesForSlot(slotName)
 	for _, list in pairs(data.uniques) do
 		for _, raw in ipairs(list) do
 			local ok = pcall(function()
-				local item = new("Item", raw)
+				local item = new("Item"):Item(raw)
 				item:BuildAndParseRaw()
 				if item.base then
 					local ok2, primarySlot = pcall(function() return item:GetPrimarySlot() end)
